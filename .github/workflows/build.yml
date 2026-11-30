@@ -54,14 +54,55 @@ jobs:
             deps/ffmpeg-6.1.2
           key: minis-deps-v1-${{ hashFiles('deps/build_lame.sh', 'deps/build_ffmpeg.sh', 'deps/build_ish.sh', 'deps/prepare_alpine_rootfs.sh', 'deps/build_rclone_ios.sh') }}
 
-      - name: Build native dependencies
+      - name: Fix offsets generator
         run: |
-          set -e
-          ./deps/build_lame.sh
-          ./deps/build_ffmpeg.sh
-          ./deps/build_ish.sh
-          ./deps/prepare_alpine_rootfs.sh
-          ./deps/build_rclone_ios.sh
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("deps/ish/tools/staticdefine.sh")
+          if not p.exists():
+              print("staticdefine.sh not found, skip patch")
+              raise SystemExit(0)
+          s = p.read_text()
+          if "MINIS_FALLBACK" not in s:
+              s = s.replace(
+                  "flags=$(python3 - <<END",
+                  'if [ ! -s "$compile_commands" ]; then ( cd "$(dirname "$compile_commands")" && ninja -t compdb > compile_commands.json ); fi  # MINIS_FALLBACK\n'
+                  "flags=$(python3 - <<END",
+                  1)
+              s = s.replace(
+                  "command = command['command']",
+                  "command = command.get('command') or ' '.join(command.get('arguments', []))",
+                  1)
+              p.write_text(s)
+          print(s)
+          PY
+
+      - name: Dep 1/5 - lame
+        run: ./deps/build_lame.sh
+
+      - name: Dep 2/5 - ffmpeg
+        run: ./deps/build_ffmpeg.sh
+
+      - name: Dep 3/5 - iSH
+        run: |
+          set -o pipefail
+          ./deps/build_ish.sh 2>&1 | tee ish-build.log || {
+            echo "=========== REAL ERROR ==========="
+            grep -n "FAILED:" ish-build.log | tail -5 || true
+            grep -A 20 "FAILED:" ish-build.log | tail -60 || true
+            echo "=========== LOG TAIL ==========="
+            tail -60 ish-build.log || true
+            echo "=========== COMPDB ==========="
+            ls -l deps/ish/build-ios/compile_commands.json 2>/dev/null || echo "no compile_commands.json"
+            head -c 400 deps/ish/build-ios/compile_commands.json 2>/dev/null || true
+            exit 1
+          }
+
+      - name: Dep 4/5 - alpine rootfs
+        run: ./deps/prepare_alpine_rootfs.sh
+
+      - name: Dep 5/5 - rclone
+        run: ./deps/build_rclone_ios.sh
 
       - name: Copy customization template
         run: |
@@ -86,8 +127,7 @@ jobs:
         run: |
           set -e
           APP="build/Build/Products/Release-iphoneos/Minis.app"
-          test -d "$APP"
-          rm -rf Payload Minis-unsigned.ipa
+          test -d "$APP"rm -rf Payload Minis-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP" Payload/
           ditto -c -k --sequesterRsrc --keepParent Payload Minis-unsigned.ipa
